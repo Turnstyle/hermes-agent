@@ -29,6 +29,7 @@ import { publishActiveConnection, publishRider, republishPrimaryConnection } fro
 import {
   backgroundDialCoolingDown,
   connectionDialCoolingDown,
+  connectionDialsSaturated,
   forgetStallParks,
   isMissingConnectionError,
   isMissingProfileError,
@@ -39,7 +40,8 @@ import {
   recordSecondaryDisconnect,
   resetDialBudget,
   reviveDueStallPark,
-  SECONDARY_STALLED_DIAL_BUDGET
+  SECONDARY_STALLED_DIAL_BUDGET,
+  siblingDials
 } from '@/store/gateway-dial-failures'
 import { isKeptRoute } from '@/store/gateway-kept-routes'
 import { $primaryGatewayRoute, notePrimaryGatewaySwap } from '@/store/gateway-primary-route'
@@ -675,9 +677,23 @@ async function openSecondaryForRequest(entry: Secondary, spawnPriority: SpawnPri
 
   assertCloudMachineAwake(entry.connectionId, spawnPriority === 'foreground' || g.activeKey === entry.scope)
 
-  if (spawnPriority !== 'foreground' && (backgroundDialCoolingDown(entry.scope) || connectionDialCoolingDown(entry))) {
-    scheduleReconnect(entry)
-    throw new Error(`Backend for "${entry.profile}" is reconnecting; retry after it settles.`)
+  if (spawnPriority !== 'foreground') {
+    assertBackgroundDialAllowed(entry)
+
+    // A roster tick asks every profile scope of a connection at once. Take turns dialing that host
+    // instead of starting them all together. Each wait ends when a dial ahead settles, and a dial is
+    // bounded by its own timeout, so a caller is delayed, never dropped. The check and the dial
+    // below run in one synchronous step, so callers woken together cannot all take the same slot.
+    while (connectionDialsSaturated(entry)) {
+      await Promise.race(siblingDials(entry).map(dial => dial.catch(() => undefined)))
+    }
+
+    if (isOpen(entry.gateway)) {
+      return
+    }
+
+    // A sibling that failed while this one waited opened the connection's cooldown.
+    assertBackgroundDialAllowed(entry)
   }
 
   try {
@@ -685,6 +701,13 @@ async function openSecondaryForRequest(entry: Secondary, spawnPriority: SpawnPri
   } catch (error) {
     recordDialFailure(entry, error)
     throw error
+  }
+}
+
+function assertBackgroundDialAllowed(entry: Secondary): void {
+  if (backgroundDialCoolingDown(entry.scope) || connectionDialCoolingDown(entry)) {
+    scheduleReconnect(entry)
+    throw new Error(`Backend for "${entry.profile}" is reconnecting; retry after it settles.`)
   }
 }
 
@@ -717,6 +740,14 @@ async function reconnectSecondary(entry: Secondary, wake = false): Promise<void>
   // A sibling profile scope of this connection just failed: its gateway is the one this dial would
   // reach (and mint a ws-ticket from). Wait out that window on this ladder's next rung.
   if (connectionDialCoolingDown(entry)) {
+    scheduleReconnect(entry)
+
+    return
+  }
+
+  // Enough sibling scopes are already dialing that host: take a later rung instead of joining the
+  // burst. The user's Reconnect (*wake*) is their own open and is never held back.
+  if (!wake && connectionDialsSaturated(entry)) {
     scheduleReconnect(entry)
 
     return

@@ -164,6 +164,38 @@ export function connectionDialCoolingDown(entry: Pick<Secondary, 'connectionId' 
   return false
 }
 
+// Background dials one saved connection may have in flight at once. Every profile scope of a
+// connection lands on the same host, and an SSH connection gives each scope its own login,
+// capability probe and gateway attach. Dialing a whole roster of them in one tick asks that host
+// for dozens of logins at once (sshd's default MaxStartups starts refusing at 10), the failures
+// retry together, and a loaded host never gets the quiet it needs to answer any of them.
+export const CONNECTION_BACKGROUND_DIAL_LIMIT = 4
+
+/** The dials in flight for OTHER scopes of *entry*'s saved connection. */
+export function siblingDials(entry: Pick<Secondary, 'connectionId' | 'scope'>): Promise<void>[] {
+  const dials: Promise<void>[] = []
+
+  if (!entry.connectionId) {
+    return dials
+  }
+
+  for (const sibling of gatewayState().secondaries.values()) {
+    if (sibling.scope !== entry.scope && sibling.connectionId === entry.connectionId && sibling.connectPromise) {
+      dials.push(sibling.connectPromise)
+    }
+  }
+
+  return dials
+}
+
+/** True while *entry*'s saved connection already has CONNECTION_BACKGROUND_DIAL_LIMIT sibling scopes
+ *  dialing. A background dial then waits its turn or takes a later ladder rung instead of joining
+ *  the burst. The user's own open never asks: it dials at once and only counts against later
+ *  background dials. */
+export function connectionDialsSaturated(entry: Pick<Secondary, 'connectionId' | 'scope'>): boolean {
+  return siblingDials(entry).length >= CONNECTION_BACKGROUND_DIAL_LIMIT
+}
+
 /** One dial of *entry* settled: its Cloud outcome (`noteCloudRowDialOutcome`) is recorded only while
  *  *entry* still owns its scope, so a replaced entry's late answer never undoes a repair. Returns
  *  whether a real failure now stands (the socket then parks until the user opens it again). */
