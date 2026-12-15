@@ -226,8 +226,12 @@ def _watch_submitter(db, run_id):
     import os
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    from sqlite_support import read_only_db_uri
+
     def watch():
-        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        # A raw header probe during reinitialization would drop this reader's POSIX locks.
+        with closing(connect_tracked(read_only_db_uri(db), uri=True, tracking_path=db)) as conn:
             while not _TURNS_DONE.wait(1.0):
                 try:
                     row = conn.execute('SELECT worker_pid, worker_started_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
