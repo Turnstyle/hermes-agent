@@ -241,7 +241,11 @@ function syncRelayRetention(connections: RelayConnection[]) {
 
   for (const connection of connections) {
     if (!relayRouteRetentions.has(JSON.stringify(connection.route))) {
-      relayRouteRetentions.set(JSON.stringify(connection.route), host.retainProfileSocket(connection.route))
+      try {
+        relayRouteRetentions.set(JSON.stringify(connection.route), host.retainProfileSocket(connection.route))
+      } catch {
+        // Retention is an optimization. A failed pin must not abort roster sync or delivery.
+      }
     }
   }
 }
@@ -461,6 +465,10 @@ async function syncRelayRosters() {
     }
 
     relay.rosterClearedFor = null
+
+    // Pin before the first roster RPC, not just on the first drain 30s later. Otherwise
+    // each request releases its socket and the next sync cold-dials every profile again.
+    syncRelayRetention(connections)
 
     const agentsByConnection = new Map<string, RelayAgentRow[]>()
     // One profiles.list per connection: its routes share a socket and answer one profile set.

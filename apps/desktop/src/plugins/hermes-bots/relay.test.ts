@@ -448,6 +448,10 @@ describe('relay-route socket retention (#93594)', () => {
     const { startBotRelay, stopBotRelay } = await loadRelay()
 
     startBotRelay()
+    await vi.advanceTimersByTimeAsync(0)
+    // The first roster requests would otherwise close their sockets before the first drain.
+    expect(pins.map(pin => pin.route.connectionId)).toEqual(['a', 'b'])
+    expect(hostMock.retainProfileSocket).toHaveBeenCalledBefore(hostMock.requestProfile as ReturnType<typeof vi.fn>)
 
     for (let tick = 0; tick < 4; tick += 1) {
       await pushAndSettle()
