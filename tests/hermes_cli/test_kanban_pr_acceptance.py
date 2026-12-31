@@ -347,3 +347,139 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+_PLAN_MESSAGE = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+_HEAD = "a" * 40
+
+
+@pytest.fixture
+def plan_api(monkeypatch):
+    """Exercise gh's paginated error envelope and the actual acceptance collector."""
+    import subprocess
+    from hermes_cli import kanban_pr_acceptance as gate
+
+    state = dict(required=[], runs=[dict(id=1, name="ci", app={"id": 17}, head_sha=_HEAD,
+                                         status="completed", conclusion="success")],
+                 statuses=[], reads=[], body=[dict(message=_PLAN_MESSAGE, status="403")],
+                 denied="/rules/branches/", code=403, rc=1,
+                 current={"head": {"sha": _HEAD}, "base": {"ref": "release/1"}, "state": "open"})
+
+    def run(cmd, **kwargs):
+        path = cmd[2]
+        state["reads"].append(path)
+        if state["denied"] in path:
+            body = state["body"]
+            raise subprocess.CalledProcessError(state["rc"], cmd,
+                output=body if isinstance(body, str) else json.dumps(body),
+                stderr=f"gh: secret {_PLAN_MESSAGE} (HTTP {state['code']})")
+        if path == "graphql":
+            pr = dict(headRefOid=_HEAD, baseRefName="release/1", state="OPEN",
+                      baseRef={"branchProtectionRule": {"requiredStatusChecks": state["required"]}})
+            value = {"data": {"repository": {"pullRequest": pr}}}
+        elif "/rules/branches/" in path:
+            value = state.get("rules", [[]])
+        elif "/check-runs" in path:
+            value = [{"total_count": state.get("total", len(state["runs"])), "check_runs": state["runs"]}]
+        elif "/statuses" in path:
+            value = [state["statuses"]]
+        else:
+            assert path == "repos/acme/repo/pulls/7"
+            value = state["current"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(value))
+
+    monkeypatch.setattr(gate.subprocess, "run", run)
+    return state, lambda: gate.collect_acceptance("acme/repo", "https://github.com/acme/repo/pull/7")
+
+
+def test_plan_limits_only_rules_get(plan_api):
+    state, collect = plan_api
+    result = collect()
+    assert result["ok"], result
+    assert result["required"] == [] and "plan" in result["detail"]
+    assert [c["id"] for c in result["checks"]] == [1]
+    assert state["reads"][1].endswith("/rules/branches/release%2F1?per_page=100")
+    assert state["reads"][-1].endswith("/pulls/7")
+
+@pytest.mark.parametrize("changes", [
+    {"code": 401}, {"code": 404}, {"code": 503}, {"rc": 4},
+    {"body": "not JSON"}, {"body": _PLAN_MESSAGE},
+    {"body": [{"message": "Resource not accessible by integration", "status": "403"}]},
+    {"body": [{"message": _PLAN_MESSAGE + " ", "status": "403"}]},
+    {"body": [{"message": _PLAN_MESSAGE, "status": "401"}]},
+    {"body": [[], {"message": _PLAN_MESSAGE, "status": "403"}]},
+])
+def test_plan_denials_do_not_fall_through(plan_api, changes):
+    state, collect = plan_api
+    state.update(changes)
+    result = collect()
+    assert not result["ok"] and result["classification"] in {"auth", "infra"}
+    assert len(state["reads"]) == 2 and "secret" not in str(result)
+
+
+@pytest.mark.parametrize("path", ["graphql", "/check-runs", "/statuses", "/pulls/"])
+def test_plan_denial_elsewhere_refuses(plan_api, path):
+    state, collect = plan_api
+    state.update(denied=path, body={"message": _PLAN_MESSAGE, "status": "403"}, required=[{"context": "ci"}])
+    result = collect()
+    assert not result["ok"] and result["classification"] == "plan_limit"
+    assert "secret" not in str(result)
+
+
+def test_plan_never_infers_on_normal_empty_rules(plan_api):
+    state, collect = plan_api
+    state.update(denied="never")
+    assert collect()["classification"] == "missing"
+    assert len(state["reads"]) == 2
+    state["rules"] = [[{"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "ci", "integration_id": 17}]}}]]
+    assert collect()["ok"]
+
+
+def test_plan_preserves_app_pin_and_protected_contexts(plan_api):
+    state, collect = plan_api
+    state.update(required=[{"context": "ci", "app": {"databaseId": 19}}],
+                 statuses=[{"context": "ci", "id": 9, "state": "success"}])
+    assert collect()["classification"] == "unverifiable_app"
+    state["runs"].append(dict(state["runs"][0], id=2, name="optional", conclusion="failure"))
+    state["runs"][0]["app"] = {"id": 19}
+    assert collect()["ok"]
+    state["required"].append({"context": "lint"})
+    assert collect()["classification"] == "missing"
+
+
+@pytest.mark.parametrize("change", [dict(conclusion="failure"), dict(conclusion="skipped"),
+    dict(conclusion="neutral"), dict(conclusion=None), dict(status="in_progress"),
+    dict(head_sha="b" * 40), dict(app=None)])
+def test_plan_checks_every_observed_run(plan_api, change):
+    state, collect = plan_api
+    state["runs"].append(dict(state["runs"][0], id=2, **change))
+    assert not collect()["ok"]
+
+
+def test_plan_empty_or_incomplete_ci_refused(plan_api):
+    state, collect = plan_api
+    state["total"] = 2
+    assert collect()["classification"] == "infra"
+    state.update(runs=[], total=0)
+    assert collect()["classification"] == "missing"
+    assert state["reads"][-1].endswith("/pulls/7")
+
+
+def test_plan_legacy_status_must_be_current_and_green(plan_api):
+    state, collect = plan_api
+    state.update(statuses=[dict(context="ci", id=5, state="success"), dict(context="ci", id=6, state="pending")])
+    assert collect()["classification"] == "pending"
+    state["runs"] = []
+    state["statuses"].append(dict(context="ci", id=7, state="success"))
+    assert collect()["ok"]
+    state["statuses"][-1]["sha"] = "b" * 40
+    assert not collect()["ok"]
+
+
+@pytest.mark.parametrize("change", [dict(head={"sha": "b" * 40}), dict(base={"ref": "other"}),
+                                    dict(state="closed", merged=False)])
+def test_plan_rereads_pr_after_evidence(plan_api, change):
+    state, collect = plan_api
+    state["current"].update(change)
+    assert collect()["classification"] == "stale"
+    assert state["reads"][-1].endswith("/pulls/7")
